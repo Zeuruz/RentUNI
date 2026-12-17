@@ -1,32 +1,40 @@
-// RentaGlass v3 — Lógica Principal Offline-First
-// v2: Soporte multi-abono por local y mes
-// v3: Servicios fijos (Seguros, Internet) vs Servicios variables (Agua, Luz, Gas) en "Esperando recibo" sin monto precargado
+// RentUni v4 — Lógica Principal (Firebase Firestore Tiempo Real + Persistencia Offline + NIP por Usuario)
 
 const MESES_ES = [
   'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
   'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'
 ];
 
+const SESSION_KEY = 'rentuni_active_user_id';
+
 const state = {
   currentDate: new Date(),
   activeTab: 'view-cobros',
-  beneficiariosUnlocked: false
+  beneficiariosUnlocked: false,
+  usuariosUnlocked: false,
+  currentUserId: localStorage.getItem(SESSION_KEY) || null,
+  selectedProfileId: null
 };
 
-// Determina si un servicio es variable (no tiene tarifa fija mensual precargada)
+function getCurrentUser() {
+  const users = window.rentUniData.usuarios || [];
+  return users.find((u) => u.id === state.currentUserId) || null;
+}
+
+function isAdminUser() {
+  const u = getCurrentUser();
+  return Boolean(u && u.rol === 'admin');
+}
+
 function isServicioVariable(srv) {
   if (typeof srv.esVariable === 'boolean') return srv.esVariable;
   const n = (srv.nombre || '').toLowerCase();
-  if (n.includes('agua') || n.includes('luz') || n.includes('cfe') || n.includes('gas')) {
-    return true;
-  }
+  if (n.includes('agua') || n.includes('luz') || n.includes('cfe') || n.includes('gas')) return true;
   return Number(srv.montoBase) === 0;
 }
 
 function getPeriodoKey(date = state.currentDate) {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  return `${y}-${m}`;
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
 }
 
 function formatPeriodoHumano(periodoKey) {
@@ -35,13 +43,25 @@ function formatPeriodoHumano(periodoKey) {
 }
 
 function formatMoney(num) {
-  const val = Number(num) || 0;
-  return val.toLocaleString('es-MX', {
+  return (Number(num) || 0).toLocaleString('es-MX', {
     style: 'currency',
     currency: 'MXN',
     minimumFractionDigits: 2,
     maximumFractionDigits: 2
   });
+}
+
+function formatRelativeTime(iso) {
+  if (!iso) return '';
+  const diffSec = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
+  if (diffSec < 60) return 'hace un momento';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `hace ${diffMin} min`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `hace ${diffHr} h`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay === 1) return 'ayer';
+  return `hace ${diffDay} días`;
 }
 
 function escapeHTML(str) {
@@ -61,11 +81,33 @@ function showToast(msg) {
 }
 
 // ==================== INICIALIZACIÓN ====================
-document.addEventListener('DOMContentLoaded', async () => {
+document.addEventListener('DOMContentLoaded', () => {
   registerServiceWorker();
-  await inicializarDatosBase();
   bindGlobalEvents();
-  await renderAll();
+
+  // Escuchar cambios en tiempo real desde Firestore (y caché offline)
+  suscribirDatosEnTiempoReal(({ fromCache, hasPending, error }) => {
+    const syncPill = document.getElementById('syncStatusPill');
+    if (error) {
+      syncPill.textContent = 'Sin conexión';
+      syncPill.classList.add('offline');
+    } else if (hasPending) {
+      syncPill.textContent = 'Subiendo...';
+      syncPill.classList.add('offline');
+    } else if (fromCache) {
+      syncPill.textContent = 'Offline';
+      syncPill.classList.add('offline');
+    } else {
+      syncPill.textContent = 'En vivo';
+      syncPill.classList.remove('offline');
+    }
+
+    renderAuthScreen();
+    if (getCurrentUser()) {
+      document.getElementById('authOverlay').classList.add('hidden');
+      renderAll();
+    }
+  });
 });
 
 function registerServiceWorker() {
@@ -73,15 +115,8 @@ function registerServiceWorker() {
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker
       .register('./sw.js')
-      .then(() => {
-        if (swLabel) swLabel.textContent = 'Activo (Offline listo)';
-      })
-      .catch(() => {
-        if (swLabel) {
-          swLabel.textContent = 'Modo local';
-          swLabel.className = 'text-amber';
-        }
-      });
+      .then(() => { if (swLabel) swLabel.textContent = 'Activo (Offline listo)'; })
+      .catch(() => { if (swLabel) { swLabel.textContent = 'Modo local'; swLabel.className = 'text-amber'; } });
   } else if (swLabel) {
     swLabel.textContent = 'No soportado';
   }
@@ -104,6 +139,26 @@ function bindGlobalEvents() {
     showToast('Mes actual seleccionado');
   });
 
+  document.getElementById('btnCurrentUserChip').addEventListener('click', () => {
+    state.currentUserId = null;
+    localStorage.removeItem(SESSION_KEY);
+    state.selectedProfileId = null;
+    renderAuthScreen();
+    document.getElementById('authOverlay').classList.remove('hidden');
+  });
+
+  document.getElementById('btnAuthBack').addEventListener('click', () => {
+    state.selectedProfileId = null;
+    document.getElementById('authNipInput').value = '';
+    document.getElementById('authErrorMsg').textContent = '';
+    renderAuthScreen();
+  });
+
+  document.getElementById('btnAuthSubmit').addEventListener('click', handleAuthSubmit);
+  document.getElementById('authNipInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') handleAuthSubmit();
+  });
+
   document.querySelectorAll('.dock-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = btn.dataset.target;
@@ -119,6 +174,16 @@ function bindGlobalEvents() {
   document.getElementById('btnNuevoLocal').addEventListener('click', openNuevoLocalSheet);
   document.getElementById('btnNuevoGastoEventual').addEventListener('click', openNuevoGastoEventualSheet);
 
+  document.getElementById('btnToggleEditUsuarios').addEventListener('click', () => {
+    state.usuariosUnlocked = !state.usuariosUnlocked;
+    const btn = document.getElementById('btnToggleEditUsuarios');
+    btn.classList.toggle('unlocked', state.usuariosUnlocked);
+    btn.innerHTML = state.usuariosUnlocked
+      ? '<span class="lock-icon">🔓</span> Edición activa'
+      : '<span class="lock-icon">🔒</span> Desbloquear';
+    renderAjustesUsuarios();
+  });
+
   document.getElementById('btnToggleEditBeneficiarios').addEventListener('click', () => {
     state.beneficiariosUnlocked = !state.beneficiariosUnlocked;
     const btn = document.getElementById('btnToggleEditBeneficiarios');
@@ -129,13 +194,13 @@ function bindGlobalEvents() {
     renderAjustesBeneficiarios();
   });
 
-  document.getElementById('btnExportJSON').addEventListener('click', async () => {
-    const backup = await exportarRespaldoJSON();
+  document.getElementById('btnExportJSON').addEventListener('click', () => {
+    const backup = exportarRespaldoJSON();
     const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `RentaGlass_Respaldo_${getPeriodoKey()}_${Date.now()}.json`;
+    a.download = `RentUni_Respaldo_${getPeriodoKey()}_${Date.now()}.json`;
     a.click();
     URL.revokeObjectURL(url);
     showToast('Respaldo JSON descargado');
@@ -147,9 +212,10 @@ function bindGlobalEvents() {
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      await importarRespaldoJSON(parsed);
-      await renderAll();
-      showToast('Respaldo importado con éxito');
+      const u = getCurrentUser();
+      await importarRespaldoJSON(parsed, u ? u.nombre : 'Usuario');
+      renderAll();
+      showToast('Respaldo subido a la nube con éxito');
     } catch (err) {
       alert('Error al importar respaldo: ' + err.message);
     } finally {
@@ -162,38 +228,115 @@ function bindGlobalEvents() {
   setupSheetSwipeToClose();
 }
 
+// ==================== AUTENTICACIÓN CON 4 PERFILES Y NIP ====================
+function renderAuthScreen() {
+  const grid = document.getElementById('authProfilesGrid');
+  const nipSec = document.getElementById('authNipSection');
+  const users = window.rentUniData.usuarios || [];
+
+  if (state.selectedProfileId) {
+    const u = users.find((x) => x.id === state.selectedProfileId);
+    if (!u) { state.selectedProfileId = null; return renderAuthScreen(); }
+    grid.style.display = 'none';
+    nipSec.style.display = 'block';
+    document.getElementById('authSelectedName').textContent = `${u.nombre}${u.rol === 'admin' ? ' (Admin)' : ''}`;
+    document.getElementById('authNipHint').textContent = u.nip
+      ? 'Ingresa tu NIP de 4 dígitos'
+      : 'Primera vez: crea tu NIP de 4 dígitos';
+    document.getElementById('btnAuthSubmit').textContent = u.nip ? 'Entrar' : 'Guardar NIP y entrar';
+    setTimeout(() => document.getElementById('authNipInput').focus(), 100);
+    return;
+  }
+
+  grid.style.display = 'grid';
+  nipSec.style.display = 'none';
+  grid.innerHTML = users
+    .map((u) => `
+      <div class="profile-tile" data-pick-user="${u.id}">
+        <div class="profile-avatar" style="background:${u.color || '#38bdf8'};">
+          ${escapeHTML((u.nombre || 'U').charAt(0).toUpperCase())}
+        </div>
+        <div class="profile-name">${escapeHTML(u.nombre)}</div>
+        <div class="profile-role">${u.rol === 'admin' ? 'Admin · Cobros' : 'Servicios y Vista'}</div>
+      </div>
+    `)
+    .join('');
+
+  grid.querySelectorAll('[data-pick-user]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.selectedProfileId = el.dataset.pickUser;
+      document.getElementById('authNipInput').value = '';
+      document.getElementById('authErrorMsg').textContent = '';
+      renderAuthScreen();
+    });
+  });
+}
+
+async function handleAuthSubmit() {
+  const users = window.rentUniData.usuarios || [];
+  const u = users.find((x) => x.id === state.selectedProfileId);
+  const nipVal = document.getElementById('authNipInput').value.trim();
+  const errEl = document.getElementById('authErrorMsg');
+
+  if (!/^\d{4}$/.test(nipVal)) {
+    errEl.textContent = 'El NIP debe tener exactamente 4 números.';
+    return;
+  }
+
+  if (!u.nip) {
+    // Crear NIP por primera vez
+    u.nip = nipVal;
+    await guardarEnNube(`Configuró su NIP de acceso`, u.nombre);
+    showToast(`¡Bienvenido, ${u.nombre}!`);
+  } else if (u.nip !== nipVal) {
+    errEl.textContent = 'NIP incorrecto. Intenta de nuevo.';
+    return;
+  }
+
+  state.currentUserId = u.id;
+  localStorage.setItem(SESSION_KEY, u.id);
+  document.getElementById('authOverlay').classList.add('hidden');
+  renderAll();
+}
+
 // ==================== RENDERIZADO PRINCIPAL ====================
-async function renderAll() {
+function renderAll() {
   const periodo = getPeriodoKey();
   document.getElementById('currentPeriodLabel').textContent = formatPeriodoHumano(periodo);
 
-  const [locales, pagos, servicios, gastosReg, beneficiarios, entregas] = await Promise.all([
-    db.locales.orderBy('orden').toArray(),
-    db.pagos.where('periodo').equals(periodo).toArray(),
-    db.servicios.orderBy('orden').toArray(),
-    db.gastos_registro.where('periodo').equals(periodo).toArray(),
-    db.beneficiarios.orderBy('orden').toArray(),
-    db.reparto_entregas.where('periodo').equals(periodo).toArray()
-  ]);
+  const user = getCurrentUser();
+  const chip = document.getElementById('btnCurrentUserChip');
+  if (user && chip) chip.textContent = `👤 ${user.nombre.split(' ')[0]}`;
+
+  const d = window.rentUniData;
+  const locales = [...(d.locales || [])].sort((a, b) => (a.orden || 0) - (b.orden || 0));
+  const pagos = (d.pagos || []).filter((p) => p.periodo === periodo);
+  const servicios = [...(d.servicios || [])].sort((a, b) => (a.orden || 0) - (b.orden || 0));
+  const gastosReg = (d.gastos_registro || []).filter((g) => g.periodo === periodo);
+  const beneficiarios = [...(d.beneficiarios || [])].sort((a, b) => (a.orden || 0) - (b.orden || 0));
+  const entregas = (d.reparto_entregas || []).filter((e) => e.periodo === periodo);
 
   renderCobrosView(periodo, locales, pagos);
   renderServiciosView(periodo, servicios, gastosReg, beneficiarios);
   renderRepartoView(periodo, pagos, servicios, gastosReg, beneficiarios, entregas);
+  renderActividadView();
+  renderAjustesUsuarios();
   renderAjustesBeneficiarios(beneficiarios);
 }
 
-// ==================== VISTA 1: COBROS (CON SOPORTE MULTI-PAGO) ====================
+// ==================== VISTA 1: COBROS (SOLO ADMIN EDITA, TODOS VEN) ====================
 function renderCobrosView(periodo, locales, pagos) {
+  const admin = isAdminUser();
+  document.getElementById('cobrosRoleBanner').style.display = admin ? 'none' : 'flex';
+  document.getElementById('btnNuevoLocal').style.display = admin ? 'inline-flex' : 'none';
+
   const pagosPorLocal = new Map();
   pagos.forEach((p) => {
     if (!pagosPorLocal.has(p.localId)) pagosPorLocal.set(p.localId, []);
     pagosPorLocal.get(p.localId).push(p);
   });
 
-  let totalEsperado = 0;
-  let totalRecaudado = 0;
-  let activosCount = 0;
-  let liquidadosCount = 0;
+  let totalEsperado = 0, totalRecaudado = 0, activosCount = 0, liquidadosCount = 0;
 
   locales.forEach((loc) => {
     const listaPagos = pagosPorLocal.get(loc.id) || [];
@@ -204,9 +347,7 @@ function renderCobrosView(periodo, locales, pagos) {
       activosCount++;
       totalEsperado += rentaBase;
       totalRecaudado += abonadoLocal;
-      if (abonadoLocal >= rentaBase - 0.01 && rentaBase > 0) {
-        liquidadosCount++;
-      }
+      if (abonadoLocal >= rentaBase - 0.01 && rentaBase > 0) liquidadosCount++;
     } else if (abonadoLocal > 0) {
       totalRecaudado += abonadoLocal;
     }
@@ -223,11 +364,6 @@ function renderCobrosView(periodo, locales, pagos) {
     faltante > 0.01 ? `Faltan ${formatMoney(faltante)}` : '¡Mes completado!';
 
   const container = document.getElementById('localesListContainer');
-  if (!locales.length) {
-    container.innerHTML = `<div class="glass-card"><p class="card-desc">No hay locales registrados. Toca "+ Nuevo local" para comenzar.</p></div>`;
-    return;
-  }
-
   container.innerHTML = locales
     .map((loc) => {
       const listaPagos = pagosPorLocal.get(loc.id) || [];
@@ -239,34 +375,21 @@ function renderCobrosView(periodo, locales, pagos) {
       const isLiquidado = !isTemporal && abonadoLocal >= rentaBase - 0.01 && rentaBase > 0;
       const isParcial = !isTemporal && abonadoLocal > 0 && !isLiquidado;
 
-      let cardClass = 'item-glass-card ';
-      let orbIcon = '•';
-      let badgeHTML = '';
-      let displayPrice = formatMoney(rentaBase);
+      let cardClass = 'item-glass-card ', orbIcon = '•', badgeHTML = '', displayPrice = formatMoney(rentaBase);
 
       if (isTemporal) {
-        cardClass += 'is-temporal';
-        orbIcon = '⏸';
+        cardClass += 'is-temporal'; orbIcon = '⏸';
         badgeHTML = `<span class="status-badge badge-temporal">Desocupado temporalmente</span>`;
       } else if (isLiquidado) {
-        cardClass += 'is-paid';
-        orbIcon = '✓';
-        displayPrice = formatMoney(abonadoLocal);
-        if (listaPagos.length > 1) {
-          badgeHTML = `<span class="status-badge badge-paid">Liquidado · ${listaPagos.length} pagos</span>`;
-        } else {
-          const p0 = listaPagos[0];
-          const metodoLabel = p0.metodoPago === 'transferencia' ? 'Transferencia' : p0.metodoPago === 'efectivo' ? 'Efectivo' : 'Otro';
-          badgeHTML = `<span class="status-badge badge-paid">Pagado · ${metodoLabel}</span>`;
-        }
+        cardClass += 'is-paid'; orbIcon = '✓'; displayPrice = formatMoney(abonadoLocal);
+        badgeHTML = listaPagos.length > 1
+          ? `<span class="status-badge badge-paid">Liquidado · ${listaPagos.length} pagos</span>`
+          : `<span class="status-badge badge-paid">Pagado · ${listaPagos[0].metodoPago === 'transferencia' ? 'Transferencia' : listaPagos[0].metodoPago === 'efectivo' ? 'Efectivo' : 'Otro'}</span>`;
       } else if (isParcial) {
-        cardClass += 'is-partial';
-        orbIcon = '½';
-        displayPrice = `${formatMoney(abonadoLocal)} / ${formatMoney(rentaBase)}`;
+        cardClass += 'is-partial'; orbIcon = '½'; displayPrice = `${formatMoney(abonadoLocal)} / ${formatMoney(rentaBase)}`;
         badgeHTML = `<span class="status-badge badge-partial">Abono (${listaPagos.length}) · Resta ${formatMoney(saldoRestante)}</span>`;
       } else {
-        cardClass += 'is-pending';
-        orbIcon = '$';
+        cardClass += 'is-pending'; orbIcon = '$';
         badgeHTML = `<span class="status-badge badge-pending">Pendiente</span>`;
       }
 
@@ -292,14 +415,23 @@ function renderCobrosView(periodo, locales, pagos) {
     card.addEventListener('click', () => {
       const id = Number(card.dataset.localId);
       const loc = locales.find((l) => l.id === id);
-      const listaPagos = pagosPorLocal.get(id) || [];
-      openLocalActionSheet(loc, listaPagos, periodo);
+      openLocalActionSheet(loc, pagosPorLocal.get(id) || [], periodo);
     });
   });
+
+  // Mini tarjeta de última actividad
+  const log = window.rentUniData.actividad || [];
+  const lastEl = document.getElementById('lastActivityMini');
+  if (log.length) {
+    const last = log[0];
+    lastEl.innerHTML = `<strong>Última actividad:</strong> ${escapeHTML(last.usuario)} — ${escapeHTML(last.texto)} <span style="opacity:0.7;">(${formatRelativeTime(last.fecha)})</span>`;
+  } else {
+    lastEl.innerHTML = `<strong>Actividad:</strong> Sin movimientos registrados aún.`;
+  }
 }
 
-// ==================== CAJÓN DE COBRO (1 PAGO O 2+ ABONOS) ====================
 function openLocalActionSheet(local, listaPagos, periodo) {
+  const admin = isAdminUser();
   const isTemporal = local.estado === 'temporal';
   const rentaBase = Number(local.montoRenta) || 0;
   const abonadoTotal = listaPagos.reduce((acc, p) => acc + (Number(p.montoPagado) || 0), 0);
@@ -318,9 +450,9 @@ function openLocalActionSheet(local, listaPagos, periodo) {
           <div class="abono-item-row">
             <div>
               <strong>Pago #${idx + 1}: ${formatMoney(p.montoPagado)}</strong>
-              <div class="item-sub">${metodoTxt} · ${fechaTxt}</div>
+              <div class="item-sub">${metodoTxt} · ${fechaTxt}${p.registradoPor ? ` · por ${escapeHTML(p.registradoPor)}` : ''}</div>
             </div>
-            <button type="button" class="abono-del-btn" data-del-pago-id="${p.id}">Eliminar</button>
+            ${admin ? `<button type="button" class="abono-del-btn" data-del-pago-id="${p.id}">Eliminar</button>` : ''}
           </div>
         `;
       })
@@ -328,44 +460,32 @@ function openLocalActionSheet(local, listaPagos, periodo) {
 
     html += `
       <div class="glass-card" style="margin-bottom:14px; background:rgba(16,185,129,0.1); border-color:rgba(16,185,129,0.3);">
-        <div class="info-row">
-          <span>Abonado en ${formatPeriodoHumano(periodo)}</span>
-          <strong class="text-emerald">${formatMoney(abonadoTotal)} de ${formatMoney(rentaBase)}</strong>
-        </div>
-        ${
-          saldoRestante > 0.01
-            ? `<div class="info-row"><span>Saldo pendiente por cobrar</span><strong class="text-amber">${formatMoney(saldoRestante)}</strong></div>`
-            : `<div class="info-row"><span>Estado del mes</span><strong class="text-emerald">Liquidado por completo ✓</strong></div>`
-        }
+        <div class="info-row"><span>Abonado en ${formatPeriodoHumano(periodo)}</span><strong class="text-emerald">${formatMoney(abonadoTotal)} de ${formatMoney(rentaBase)}</strong></div>
+        <div class="info-row"><span>Estado</span><strong>${saldoRestante > 0.01 ? `Resta ${formatMoney(saldoRestante)}` : 'Liquidado ✓'}</strong></div>
         <div class="mt-10">${movimientosHTML}</div>
       </div>
     `;
   }
 
+  if (!admin) {
+    html += `<div class="role-banner">🔒 Vista de solo lectura. Solo <strong>Mamá</strong> puede registrar o modificar cobros de locales.</div>`;
+    openSheet(local.nombre, html);
+    return;
+  }
+
   if (isTemporal) {
-    html += `
-      <div class="glass-card" style="border-style:dashed; margin-bottom:14px;">
-        <p class="card-desc">Este local está marcado como <strong>Desocupado temporalmente</strong>. No exige cobro este mes y su precio base se mantiene guardado (${formatMoney(rentaBase)}).</p>
-      </div>
-    `;
+    html += `<div class="glass-card" style="border-style:dashed; margin-bottom:14px;"><p class="card-desc">Local marcado como <strong>Desocupado temporalmente</strong>.</p></div>`;
   } else if (!isLiquidado) {
     const montoSugerido = saldoRestante > 0 ? saldoRestante : rentaBase;
-
     html += `
       <div class="mode-switch-pills">
-        <button type="button" class="mode-pill-btn active" id="btnModeCompleto">
-          ${tieneAbonosPrevios ? `Liquidar resta (${formatMoney(montoSugerido)})` : `Pago completo (${formatMoney(montoSugerido)})`}
-        </button>
-        <button type="button" class="mode-pill-btn" id="btnModeParcial">
-          Abono parcial (2+ pagos)
-        </button>
+        <button type="button" class="mode-pill-btn active" id="btnModeCompleto">${tieneAbonosPrevios ? `Liquidar resta (${formatMoney(montoSugerido)})` : `Pago completo (${formatMoney(montoSugerido)})`}</button>
+        <button type="button" class="mode-pill-btn" id="btnModeParcial">Abono parcial (2+ pagos)</button>
       </div>
-
       <div class="form-group">
-        <label class="form-label" id="lblMontoCobro">Monto a cobrar (${formatPeriodoHumano(periodo)}) — Precio protegido</label>
+        <label class="form-label" id="lblMontoCobro">Monto a cobrar — Precio protegido</label>
         <input type="number" step="0.01" id="inputMontoCobro" class="glass-input" value="${montoSugerido.toFixed(2)}" disabled />
       </div>
-
       <div class="form-group">
         <label class="form-label">Método de pago</label>
         <div class="method-pills-grid" id="metodoPagoGrid">
@@ -374,38 +494,25 @@ function openLocalActionSheet(local, listaPagos, periodo) {
           <div class="method-pill" data-metodo="otro">Otro</div>
         </div>
       </div>
-
       <div id="slideCobroContainer"></div>
     `;
   }
 
   html += `
     <div class="protected-edit-box">
-      <button type="button" id="btnToggleLocalEdit" class="lock-toggle-btn">
-        <span>🔒</span> Editar precio, datos o suspensión temporal
-      </button>
-
+      <button type="button" id="btnToggleLocalEdit" class="lock-toggle-btn"><span>🔒</span> Editar precio, datos o suspensión temporal</button>
       <div id="localEditDrawer" class="protected-drawer">
+        <div class="form-group"><label class="form-label">Nombre del local</label><input type="text" id="editLocalNombre" class="glass-input" value="${escapeHTML(local.nombre)}" /></div>
+        <div class="form-group"><label class="form-label">Inquilino</label><input type="text" id="editLocalInquilino" class="glass-input" value="${escapeHTML(local.inquilino || '')}" /></div>
+        <div class="form-group"><label class="form-label">Renta mensual base (MXN)</label><input type="number" step="0.01" id="editLocalMonto" class="glass-input" value="${rentaBase}" /></div>
         <div class="form-group">
-          <label class="form-label">Nombre del local</label>
-          <input type="text" id="editLocalNombre" class="glass-input" value="${escapeHTML(local.nombre)}" />
-        </div>
-        <div class="form-group">
-          <label class="form-label">Inquilino</label>
-          <input type="text" id="editLocalInquilino" class="glass-input" value="${escapeHTML(local.inquilino || '')}" />
-        </div>
-        <div class="form-group">
-          <label class="form-label">Renta mensual base (MXN)</label>
-          <input type="number" step="0.01" id="editLocalMonto" class="glass-input" value="${rentaBase}" />
-        </div>
-        <div class="form-group">
-          <label class="form-label">Disponibilidad del local</label>
+          <label class="form-label">Disponibilidad</label>
           <select id="editLocalEstado" class="glass-select">
             <option value="activo" ${local.estado === 'activo' ? 'selected' : ''}>Activo (en renta)</option>
-            <option value="temporal" ${local.estado === 'temporal' ? 'selected' : ''}>Desocupado temporalmente (desvanecido)</option>
+            <option value="temporal" ${local.estado === 'temporal' ? 'selected' : ''}>Desocupado temporalmente</option>
           </select>
         </div>
-        <button type="button" id="btnSaveLocalChanges" class="glass-btn-primary">Guardar cambios del local</button>
+        <button type="button" id="btnSaveLocalChanges" class="glass-btn-primary">Guardar cambios</button>
       </div>
     </div>
   `;
@@ -415,9 +522,10 @@ function openLocalActionSheet(local, listaPagos, periodo) {
   document.querySelectorAll('[data-del-pago-id]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const pagoId = Number(btn.dataset.delPagoId);
-      await db.pagos.delete(pagoId);
+      window.rentUniData.pagos = window.rentUniData.pagos.filter((p) => p.id !== pagoId);
+      await guardarEnNube(`Eliminó un pago de ${local.nombre}`, getCurrentUser().nombre);
       closeSheet();
-      await renderAll();
+      renderAll();
       showToast('Pago eliminado');
     });
   });
@@ -435,21 +543,21 @@ function openLocalActionSheet(local, listaPagos, periodo) {
         label: `Desliza para cobrar ${formatMoney(montoVal)}`,
         onConfirm: async () => {
           const valFinal = parseFloat(inputMonto.value);
-          if (isNaN(valFinal) || valFinal <= 0) {
-            showToast('Ingresa un monto mayor a $0');
-            return;
-          }
-          await db.pagos.add({
+          if (isNaN(valFinal) || valFinal <= 0) { showToast('Ingresa un monto mayor a $0'); return; }
+          const uName = getCurrentUser().nombre;
+          window.rentUniData.pagos.push({
+            id: nextId(window.rentUniData.pagos),
             localId: local.id,
             periodo,
             montoPagado: valFinal,
             metodoPago: metodoSeleccionado,
             fechaPago: new Date().toISOString(),
-            notas: ''
+            registradoPor: uName
           });
+          await guardarEnNube(`Cobró ${formatMoney(valFinal)} en ${local.nombre}`, uName);
           closeSheet();
-          await renderAll();
-          showToast(`Cobro de ${formatMoney(valFinal)} registrado`);
+          renderAll();
+          showToast(`Cobro registrado`);
         }
       });
     };
@@ -457,29 +565,25 @@ function openLocalActionSheet(local, listaPagos, periodo) {
     actualizarSlider(montoSugerido);
 
     btnCompleto.addEventListener('click', () => {
-      btnCompleto.classList.add('active');
-      btnParcial.classList.remove('active');
-      inputMonto.value = montoSugerido.toFixed(2);
-      inputMonto.disabled = true;
-      lblMonto.textContent = `Monto a cobrar (${formatPeriodoHumano(periodo)}) — Precio protegido`;
+      btnCompleto.classList.add('active'); btnParcial.classList.remove('active');
+      inputMonto.value = montoSugerido.toFixed(2); inputMonto.disabled = true;
+      lblMonto.textContent = 'Monto a cobrar — Precio protegido';
       actualizarSlider(montoSugerido);
     });
 
     btnParcial.addEventListener('click', () => {
-      btnParcial.classList.add('active');
-      btnCompleto.classList.remove('active');
+      btnParcial.classList.add('active'); btnCompleto.classList.remove('active');
       inputMonto.disabled = false;
-      const mitadSugerida = Math.round((montoSugerido / 2) * 100) / 100;
-      inputMonto.value = mitadSugerida.toFixed(2);
+      const mitad = Math.round((montoSugerido / 2) * 100) / 100;
+      inputMonto.value = mitad.toFixed(2);
       lblMonto.textContent = `Monto del abono (Máx. pendiente: ${formatMoney(montoSugerido)})`;
       inputMonto.focus();
-      actualizarSlider(mitadSugerida);
+      actualizarSlider(mitad);
     });
 
     inputMonto.addEventListener('input', () => {
-      const val = parseFloat(inputMonto.value) || 0;
       const labelEl = document.querySelector('#slideCobroContainer .slide-confirm-label');
-      if (labelEl) labelEl.textContent = `Desliza para cobrar ${formatMoney(val)}`;
+      if (labelEl) labelEl.textContent = `Desliza para cobrar ${formatMoney(parseFloat(inputMonto.value) || 0)}`;
     });
 
     document.querySelectorAll('#metodoPagoGrid .method-pill').forEach((pill) => {
@@ -495,9 +599,6 @@ function openLocalActionSheet(local, listaPagos, periodo) {
     const drawer = document.getElementById('localEditDrawer');
     const isOpen = drawer.classList.toggle('open');
     e.currentTarget.classList.toggle('unlocked', isOpen);
-    e.currentTarget.innerHTML = isOpen
-      ? '<span>🔓</span> Ocultar edición protegida'
-      : '<span>🔒</span> Editar precio, datos o suspensión temporal';
   });
 
   document.getElementById('btnSaveLocalChanges').addEventListener('click', async () => {
@@ -505,80 +606,56 @@ function openLocalActionSheet(local, listaPagos, periodo) {
     const inquilino = document.getElementById('editLocalInquilino').value.trim();
     const montoRenta = parseFloat(document.getElementById('editLocalMonto').value);
     const estado = document.getElementById('editLocalEstado').value;
+    if (!nombre || isNaN(montoRenta) || montoRenta < 0) { showToast('Verifica los datos'); return; }
 
-    if (!nombre || isNaN(montoRenta) || montoRenta < 0) {
-      showToast('Verifica nombre y monto válido');
-      return;
+    const idx = window.rentUniData.locales.findIndex((l) => l.id === local.id);
+    if (idx !== -1) {
+      window.rentUniData.locales[idx] = { ...window.rentUniData.locales[idx], nombre, inquilino, montoRenta, estado };
     }
-
-    await db.locales.update(local.id, { nombre, inquilino, montoRenta, estado });
+    await guardarEnNube(`Editó datos de ${nombre}`, getCurrentUser().nombre);
     closeSheet();
-    await renderAll();
+    renderAll();
     showToast('Local actualizado');
   });
 }
 
 function openNuevoLocalSheet() {
-  const html = `
-    <div class="form-group">
-      <label class="form-label">Nombre del nuevo local</label>
-      <input type="text" id="newLocalNombre" class="glass-input" placeholder="Ej. Local 4" />
-    </div>
-    <div class="form-group">
-      <label class="form-label">Inquilino (opcional)</label>
-      <input type="text" id="newLocalInquilino" class="glass-input" placeholder="Nombre del arrendatario" />
-    </div>
-    <div class="form-group">
-      <label class="form-label">Monto de renta mensual (MXN)</label>
-      <input type="number" step="0.01" id="newLocalMonto" class="glass-input" placeholder="5000.00" />
-    </div>
+  if (!isAdminUser()) return;
+  openSheet('Nuevo Local', `
+    <div class="form-group"><label class="form-label">Nombre del nuevo local</label><input type="text" id="newLocalNombre" class="glass-input" placeholder="Ej. Local 4" /></div>
+    <div class="form-group"><label class="form-label">Inquilino (opcional)</label><input type="text" id="newLocalInquilino" class="glass-input" placeholder="Nombre del arrendatario" /></div>
+    <div class="form-group"><label class="form-label">Monto de renta mensual (MXN)</label><input type="number" step="0.01" id="newLocalMonto" class="glass-input" placeholder="5000.00" /></div>
     <button type="button" id="btnCrearLocal" class="glass-btn-primary mt-10">Agregar Local</button>
-  `;
-  openSheet('Nuevo Local', html);
+  `);
 
   document.getElementById('btnCrearLocal').addEventListener('click', async () => {
     const nombre = document.getElementById('newLocalNombre').value.trim();
     const inquilino = document.getElementById('newLocalInquilino').value.trim();
     const montoRenta = parseFloat(document.getElementById('newLocalMonto').value);
+    if (!nombre || isNaN(montoRenta) || montoRenta < 0) { showToast('Completa nombre y monto válido'); return; }
 
-    if (!nombre || isNaN(montoRenta) || montoRenta < 0) {
-      showToast('Completa nombre y monto válido');
-      return;
-    }
-
-    const total = await db.locales.count();
-    await db.locales.add({
-      nombre,
-      inquilino,
-      montoRenta,
-      estado: 'activo',
-      notas: '',
-      orden: total + 1
+    window.rentUniData.locales.push({
+      id: nextId(window.rentUniData.locales),
+      nombre, inquilino, montoRenta, estado: 'activo', notas: '',
+      orden: window.rentUniData.locales.length + 1
     });
+    await guardarEnNube(`Agregó local ${nombre}`, getCurrentUser().nombre);
     closeSheet();
-    await renderAll();
+    renderAll();
     showToast('Local agregado');
   });
 }
 
-// ==================== VISTA 2: SERVICIOS FIJOS VS VARIABLES ("ESPERANDO RECIBO") ====================
+// ==================== VISTA 2: SERVICIOS (ABIERTA PARA LOS 4 USUARIOS) ====================
 function calcularTotalServiciosMes(periodo, servicios, gastosReg) {
   const regMap = new Map(gastosReg.map((r) => [r.servicioId, r]));
   let total = 0;
-
   servicios.forEach((srv) => {
     if (srv.tipo === 'eventual' && srv.periodoUnico !== periodo) return;
     const reg = regMap.get(srv.id);
-    if (reg) {
-      total += Number(reg.montoReal) || 0;
-    } else if (srv.activo !== false) {
-      // Si es variable y aún no llega el recibo, aporta $0 al total para no alterar el reparto
-      if (!isServicioVariable(srv)) {
-        total += Number(srv.montoBase) || 0;
-      }
-    }
+    if (reg) total += Number(reg.montoReal) || 0;
+    else if (srv.activo !== false && !isServicioVariable(srv)) total += Number(srv.montoBase) || 0;
   });
-
   return total;
 }
 
@@ -587,54 +664,30 @@ function renderServiciosView(periodo, servicios, gastosReg, beneficiarios) {
   const serviciosBase = servicios.filter((s) => s.tipo === 'base');
   const gastosEventuales = servicios.filter((s) => s.tipo === 'eventual' && s.periodoUnico === periodo);
 
-  let totalMes = 0;
-  let totalItems = 0;
-  let pagadosItems = 0;
+  let totalMes = 0, totalItems = 0, pagadosItems = 0;
 
-  const baseContainer = document.getElementById('serviciosBaseContainer');
-  baseContainer.innerHTML = serviciosBase
+  document.getElementById('serviciosBaseContainer').innerHTML = serviciosBase
     .map((srv) => {
       const reg = regMap.get(srv.id);
       const variable = isServicioVariable(srv);
       const isNoTocaBimestre = reg && Number(reg.montoReal) === 0 && !reg.pagado;
       const isEsperandoRecibo = variable && !reg;
       const isPaid = Boolean(reg && reg.pagado);
+      const montoAplicable = reg ? Number(reg.montoReal) : variable ? 0 : Number(srv.montoBase);
 
-      const montoAplicable = reg
-        ? Number(reg.montoReal)
-        : variable
-          ? 0
-          : Number(srv.montoBase);
+      if (!isNoTocaBimestre) { totalMes += montoAplicable; totalItems++; if (isPaid) pagadosItems++; }
 
-      if (!isNoTocaBimestre) {
-        totalMes += montoAplicable;
-        totalItems++;
-        if (isPaid) pagadosItems++;
-      }
-
-      let cardClass = 'item-glass-card ';
-      let orbIcon = '⚡';
-      let priceHTML = `<div class="item-price">${formatMoney(montoAplicable)}</div>`;
-      let badgeHTML = '';
-
+      let cardClass = 'item-glass-card ', orbIcon = '⚡', priceHTML = `<div class="item-price">${formatMoney(montoAplicable)}</div>`, badgeHTML = '';
       if (isNoTocaBimestre) {
-        cardClass += 'is-temporal';
-        orbIcon = '⏸';
-        priceHTML = `<div class="item-price">$0.00</div>`;
-        badgeHTML = `<span class="status-badge badge-temporal">Sin cobro este mes (Bimestral)</span>`;
+        cardClass += 'is-temporal'; orbIcon = '⏸'; priceHTML = `<div class="item-price">$0.00</div>`;
+        badgeHTML = `<span class="status-badge badge-temporal">Sin cobro este mes</span>`;
       } else if (isPaid) {
-        cardClass += 'is-paid';
-        orbIcon = '✓';
-        badgeHTML = `<span class="status-badge badge-paid">Pagado</span>`;
+        cardClass += 'is-paid'; orbIcon = '✓';
+        badgeHTML = `<span class="status-badge badge-paid">Pagado${reg.registradoPor ? ` · ${escapeHTML(reg.registradoPor.split(' ')[0])}` : ''}</span>`;
       } else if (isEsperandoRecibo) {
-        cardClass += 'is-awaiting';
-        orbIcon = '🧾';
-        priceHTML = `<div class="item-price awaiting-dash">Sin monto</div>`;
-        badgeHTML = srv.frecuencia === 'bimestral'
-          ? `<span class="status-badge badge-awaiting">Esperando recibo · Bimestral</span>`
-          : `<span class="status-badge badge-awaiting">Esperando recibo</span>`;
+        cardClass += 'is-awaiting'; orbIcon = '🧾'; priceHTML = `<div class="item-price awaiting-dash">Sin monto</div>`;
+        badgeHTML = `<span class="status-badge badge-awaiting">Esperando recibo${srv.frecuencia === 'bimestral' ? ' · Bimestral' : ''}</span>`;
       } else {
-        // Servicio fijo pendiente (Seguros, Internet)
         cardClass += 'is-pending';
         badgeHTML = `<span class="status-badge badge-pending">Tarifa fija · Pendiente</span>`;
       }
@@ -648,28 +701,20 @@ function renderServiciosView(periodo, servicios, gastosReg, beneficiarios) {
               <div class="item-sub" style="text-transform:capitalize;">${srv.frecuencia}${variable ? ' · Variable' : ' · Fijo'}</div>
             </div>
           </div>
-          <div class="item-right">
-            ${priceHTML}
-            ${badgeHTML}
-          </div>
+          <div class="item-right">${priceHTML}${badgeHTML}</div>
         </div>
       `;
     })
     .join('');
 
   const evContainer = document.getElementById('gastosEventualesContainer');
-  if (!gastosEventuales.length) {
-    evContainer.innerHTML = `<div class="glass-card"><p class="card-desc">Sin gastos eventuales (pintura, reparaciones, etc.) en ${formatPeriodoHumano(periodo)}.</p></div>`;
-  } else {
-    evContainer.innerHTML = gastosEventuales
-      .map((srv) => {
+  evContainer.innerHTML = !gastosEventuales.length
+    ? `<div class="glass-card"><p class="card-desc">Sin gastos eventuales en ${formatPeriodoHumano(periodo)}.</p></div>`
+    : gastosEventuales.map((srv) => {
         const reg = regMap.get(srv.id);
         const montoAplicable = reg ? Number(reg.montoReal) : Number(srv.montoBase);
         const isPaid = Boolean(reg && reg.pagado);
-        totalMes += montoAplicable;
-        totalItems++;
-        if (isPaid) pagadosItems++;
-
+        totalMes += montoAplicable; totalItems++; if (isPaid) pagadosItems++;
         return `
           <div class="item-glass-card ${isPaid ? 'is-paid' : 'is-pending'}" data-srv-id="${srv.id}">
             <div class="item-left">
@@ -685,32 +730,18 @@ function renderServiciosView(periodo, servicios, gastosReg, beneficiarios) {
             </div>
           </div>
         `;
-      })
-      .join('');
-  }
+      }).join('');
 
   document.getElementById('serviciosTotalMes').textContent = formatMoney(totalMes);
   document.getElementById('serviciosPagadosCount').textContent = `${pagadosItems} / ${totalItems}`;
-
-  const miniBar = document.getElementById('serviciosMiniReparto');
-  miniBar.innerHTML = beneficiarios
-    .map((b) => {
-      const cuota = (totalMes * Number(b.porcentaje)) / 100;
-      return `
-        <div class="mini-share-pill">
-          <span>${escapeHTML(b.nombre.split(' ')[0])} (${b.porcentaje}%)</span>
-          <strong>${formatMoney(cuota)}</strong>
-        </div>
-      `;
-    })
+  document.getElementById('serviciosMiniReparto').innerHTML = beneficiarios
+    .map((b) => `<div class="mini-share-pill"><span>${escapeHTML(b.nombre.split(' ')[0])} (${b.porcentaje}%)</span><strong>${formatMoney((totalMes * Number(b.porcentaje)) / 100)}</strong></div>`)
     .join('');
 
   document.querySelectorAll('[data-srv-id]').forEach((el) => {
     el.addEventListener('click', () => {
       const id = Number(el.dataset.srvId);
-      const srv = servicios.find((s) => s.id === id);
-      const reg = regMap.get(id);
-      openServicioActionSheet(srv, reg, periodo, beneficiarios);
+      openServicioActionSheet(servicios.find((s) => s.id === id), regMap.get(id), periodo, beneficiarios);
     });
   });
 }
@@ -718,72 +749,35 @@ function renderServiciosView(periodo, servicios, gastosReg, beneficiarios) {
 function openServicioActionSheet(srv, regExistente, periodo, beneficiarios) {
   const variable = isServicioVariable(srv);
   const isPaid = Boolean(regExistente && regExistente.pagado);
-  const tieneMontoCapturado = Boolean(regExistente && Number(regExistente.montoReal) > 0);
+  const tieneMonto = Boolean(regExistente && Number(regExistente.montoReal) > 0);
+  const valorInicial = regExistente ? (Number(regExistente.montoReal) > 0 ? Number(regExistente.montoReal) : '') : (variable ? '' : Number(srv.montoBase));
 
-  // Si es variable y no tiene recibo capturado aún, el input arranca vacío ('') con placeholder
-  const valorInicialInput = regExistente
-    ? Number(regExistente.montoReal) > 0
-      ? Number(regExistente.montoReal)
-      : ''
-    : variable
-      ? ''
-      : Number(srv.montoBase);
-
-  const montoParaDesglose = Number(valorInicialInput) || 0;
-
-  const renderDesgloseRows = (montoBaseCalc) =>
-    beneficiarios
-      .map((b) => {
-        const parte = (montoBaseCalc * Number(b.porcentaje)) / 100;
-        return `<div class="info-row"><span>${escapeHTML(b.nombre)} (${b.porcentaje}%)</span><strong>${formatMoney(parte)}</strong></div>`;
-      })
-      .join('');
+  const renderRows = (m) => beneficiarios.map((b) => `<div class="info-row"><span>${escapeHTML(b.nombre)} (${b.porcentaje}%)</span><strong>${formatMoney((m * Number(b.porcentaje)) / 100)}</strong></div>`).join('');
 
   let html = `
     <div class="glass-card" style="margin-bottom:14px;">
       <span class="micro-label">DESGLOSE PROPORCIONAL DE ESTE RECIBO</span>
-      <div class="mt-10" id="srvDesgloseContainer">${renderDesgloseRows(montoParaDesglose)}</div>
+      <div class="mt-10" id="srvDesgloseContainer">${renderRows(Number(valorInicial) || 0)}</div>
     </div>
-
     <div class="form-group">
-      <label class="form-label">${variable && !tieneMontoCapturado ? `Cantidad del recibo llegado en ${formatPeriodoHumano(periodo)} (MXN)` : `Monto del recibo en ${formatPeriodoHumano(periodo)} (MXN)`}</label>
-      <input type="number" step="0.01" id="inputReciboMonto" class="glass-input" value="${valorInicialInput}" placeholder="Ej. 645.00" />
+      <label class="form-label">Monto del recibo en ${formatPeriodoHumano(periodo)} (MXN)</label>
+      <input type="number" step="0.01" id="inputReciboMonto" class="glass-input" value="${valorInicial}" placeholder="Ej. 645.00" />
     </div>
-  `;
-
-  if (srv.frecuencia === 'bimestral') {
-    html += `
-      <button type="button" id="btnBimestreNoToca" class="glass-btn-secondary" style="margin-bottom:10px;">
-        ⏸ Marcar en $0 este mes (No toca bimestre)
-      </button>
-    `;
-  }
-
-  if (!isPaid) {
-    html += `<div id="slidePagarServicioContainer"></div>`;
-  } else {
-    html += `<div id="slideDesmarcarServicioContainer"></div>`;
-  }
-
-  html += `
+    ${srv.frecuencia === 'bimestral' ? `<button type="button" id="btnBimestreNoToca" class="glass-btn-secondary" style="margin-bottom:10px;">⏸ Marcar en $0 este mes (No toca bimestre)</button>` : ''}
+    <div id="slideSrvContainer"></div>
     <div class="protected-edit-box">
-      <button type="button" id="btnToggleSrvEdit" class="lock-toggle-btn">
-        <span>🔒</span> Configurar tarifa fija o variable
-      </button>
+      <button type="button" id="btnToggleSrvEdit" class="lock-toggle-btn"><span>🔒</span> Configurar tarifa fija o variable</button>
       <div id="srvEditDrawer" class="protected-drawer">
+        <div class="form-group"><label class="form-label">Nombre</label><input type="text" id="editSrvNombre" class="glass-input" value="${escapeHTML(srv.nombre)}" /></div>
         <div class="form-group">
-          <label class="form-label">Nombre del servicio</label>
-          <input type="text" id="editSrvNombre" class="glass-input" value="${escapeHTML(srv.nombre)}" />
-        </div>
-        <div class="form-group">
-          <label class="form-label">Modalidad de cobro</label>
+          <label class="form-label">Modalidad</label>
           <select id="editSrvModalidad" class="glass-select">
-            <option value="fijo" ${!variable ? 'selected' : ''}>Tarifa fija mensual (precargada)</option>
-            <option value="variable" ${variable ? 'selected' : ''}>Variable (esperando recibo en blanco)</option>
+            <option value="fijo" ${!variable ? 'selected' : ''}>Tarifa fija mensual</option>
+            <option value="variable" ${variable ? 'selected' : ''}>Variable (esperando recibo)</option>
           </select>
         </div>
         <div class="form-group" id="groupEditSrvMontoBase" style="${variable ? 'display:none;' : ''}">
-          <label class="form-label">Tarifa fija mensual (MXN)</label>
+          <label class="form-label">Tarifa fija (MXN)</label>
           <input type="number" step="0.01" id="editSrvMontoBase" class="glass-input" value="${Number(srv.montoBase)}" />
         </div>
         <button type="button" id="btnSaveSrvBase" class="glass-btn-primary">Guardar configuración</button>
@@ -793,163 +787,100 @@ function openServicioActionSheet(srv, regExistente, periodo, beneficiarios) {
   `;
 
   openSheet(srv.nombre, html);
-
   const inputRecibo = document.getElementById('inputReciboMonto');
-  const desgloseEl = document.getElementById('srvDesgloseContainer');
-
-  if (variable && !tieneMontoCapturado) {
-    setTimeout(() => inputRecibo.focus(), 180);
-  }
-
-  // Recalcular desglose proporcional en vivo mientras escribes el recibo
+  if (variable && !tieneMonto) setTimeout(() => inputRecibo.focus(), 180);
   inputRecibo.addEventListener('input', () => {
-    const val = parseFloat(inputRecibo.value) || 0;
-    desgloseEl.innerHTML = renderDesgloseRows(val);
+    document.getElementById('srvDesgloseContainer').innerHTML = renderRows(parseFloat(inputRecibo.value) || 0);
   });
 
   if (srv.frecuencia === 'bimestral') {
     document.getElementById('btnBimestreNoToca').addEventListener('click', async () => {
-      if (regExistente) {
-        await db.gastos_registro.update(regExistente.id, { montoReal: 0, pagado: false, fechaPago: null });
-      } else {
-        await db.gastos_registro.add({
-          servicioId: srv.id,
-          periodo,
-          montoReal: 0,
-          pagado: false,
-          fechaPago: null
-        });
-      }
-      closeSheet();
-      await renderAll();
-      showToast('Bimestre omitido este mes ($0)');
+      const idx = window.rentUniData.gastos_registro.findIndex((r) => r.servicioId === srv.id && r.periodo === periodo);
+      if (idx !== -1) window.rentUniData.gastos_registro[idx] = { ...window.rentUniData.gastos_registro[idx], montoReal: 0, pagado: false, fechaPago: null };
+      else window.rentUniData.gastos_registro.push({ id: nextId(window.rentUniData.gastos_registro), servicioId: srv.id, periodo, montoReal: 0, pagado: false, fechaPago: null });
+      await guardarEnNube(`Omitió bimestre en ${srv.nombre}`, getCurrentUser().nombre);
+      closeSheet(); renderAll(); showToast('Bimestre omitido ($0)');
     });
   }
 
-  if (!isPaid) {
-    mountSlideToConfirm('slidePagarServicioContainer', {
-      label: 'Desliza para registrar y pagar recibo',
-      onConfirm: async () => {
-        const montoReal = parseFloat(inputRecibo.value);
-        if (isNaN(montoReal) || montoReal <= 0) {
-          showToast('Escribe primero la cantidad del recibo');
-          return;
+  mountSlideToConfirm('slideSrvContainer', isPaid
+    ? {
+        label: 'Desliza para revertir pago',
+        danger: true,
+        onConfirm: async () => {
+          window.rentUniData.gastos_registro = window.rentUniData.gastos_registro.filter((r) => !(r.servicioId === srv.id && r.periodo === periodo));
+          await guardarEnNube(`Revirtió pago de ${srv.nombre}`, getCurrentUser().nombre);
+          closeSheet(); renderAll(); showToast('Pago revertido');
         }
-        if (regExistente) {
-          await db.gastos_registro.update(regExistente.id, {
-            montoReal,
-            pagado: true,
-            fechaPago: new Date().toISOString()
-          });
-        } else {
-          await db.gastos_registro.add({
-            servicioId: srv.id,
-            periodo,
-            montoReal,
-            pagado: true,
-            fechaPago: new Date().toISOString()
-          });
+      }
+    : {
+        label: 'Desliza para registrar y pagar recibo',
+        onConfirm: async () => {
+          const montoReal = parseFloat(inputRecibo.value);
+          if (isNaN(montoReal) || montoReal <= 0) { showToast('Escribe primero la cantidad del recibo'); return; }
+          const uName = getCurrentUser().nombre;
+          const idx = window.rentUniData.gastos_registro.findIndex((r) => r.servicioId === srv.id && r.periodo === periodo);
+          if (idx !== -1) {
+            window.rentUniData.gastos_registro[idx] = { ...window.rentUniData.gastos_registro[idx], montoReal, pagado: true, fechaPago: new Date().toISOString(), registradoPor: uName };
+          } else {
+            window.rentUniData.gastos_registro.push({ id: nextId(window.rentUniData.gastos_registro), servicioId: srv.id, periodo, montoReal, pagado: true, fechaPago: new Date().toISOString(), registradoPor: uName });
+          }
+          await guardarEnNube(`Registró ${srv.nombre} (${formatMoney(montoReal)})`, uName);
+          closeSheet(); renderAll(); showToast('Recibo registrado');
         }
-        closeSheet();
-        await renderAll();
-        showToast(`${srv.nombre} (${formatMoney(montoReal)}) pagado`);
       }
-    });
-  } else {
-    mountSlideToConfirm('slideDesmarcarServicioContainer', {
-      label: 'Desliza para revertir pago',
-      danger: true,
-      onConfirm: async () => {
-        await db.gastos_registro.delete(regExistente.id);
-        closeSheet();
-        await renderAll();
-        showToast('Pago revertido');
-      }
-    });
-  }
+  );
 
   document.getElementById('btnToggleSrvEdit').addEventListener('click', (e) => {
-    const drawer = document.getElementById('srvEditDrawer');
-    const isOpen = drawer.classList.toggle('open');
+    const isOpen = document.getElementById('srvEditDrawer').classList.toggle('open');
     e.currentTarget.classList.toggle('unlocked', isOpen);
-    e.currentTarget.innerHTML = isOpen
-      ? '<span>🔓</span> Ocultar edición protegida'
-      : '<span>🔒</span> Configurar tarifa fija o variable';
   });
-
-  const selectModalidad = document.getElementById('editSrvModalidad');
-  const groupMontoBase = document.getElementById('groupEditSrvMontoBase');
-  selectModalidad.addEventListener('change', () => {
-    groupMontoBase.style.display = selectModalidad.value === 'variable' ? 'none' : 'block';
+  document.getElementById('editSrvModalidad').addEventListener('change', (e) => {
+    document.getElementById('groupEditSrvMontoBase').style.display = e.target.value === 'variable' ? 'none' : 'block';
   });
-
   document.getElementById('btnSaveSrvBase').addEventListener('click', async () => {
     const nombre = document.getElementById('editSrvNombre').value.trim();
-    const esVar = selectModalidad.value === 'variable';
+    const esVar = document.getElementById('editSrvModalidad').value === 'variable';
     const montoBase = esVar ? 0 : parseFloat(document.getElementById('editSrvMontoBase').value);
-    if (!nombre || (!esVar && (isNaN(montoBase) || montoBase < 0))) {
-      showToast('Verifica nombre y monto válido');
-      return;
-    }
-    await db.servicios.update(srv.id, { nombre, esVariable: esVar, montoBase });
-    closeSheet();
-    await renderAll();
-    showToast('Configuración del servicio guardada');
+    if (!nombre || (!esVar && (isNaN(montoBase) || montoBase < 0))) { showToast('Verifica los datos'); return; }
+    const idx = window.rentUniData.servicios.findIndex((s) => s.id === srv.id);
+    if (idx !== -1) window.rentUniData.servicios[idx] = { ...window.rentUniData.servicios[idx], nombre, esVariable: esVar, montoBase };
+    await guardarEnNube(`Editó configuración de ${nombre}`, getCurrentUser().nombre);
+    closeSheet(); renderAll(); showToast('Guardado');
   });
 
   const btnDel = document.getElementById('btnDeleteEventual');
   if (btnDel) {
     btnDel.addEventListener('click', async () => {
-      if (regExistente) await db.gastos_registro.delete(regExistente.id);
-      await db.servicios.delete(srv.id);
-      closeSheet();
-      await renderAll();
-      showToast('Gasto eventual eliminado');
+      window.rentUniData.gastos_registro = window.rentUniData.gastos_registro.filter((r) => r.servicioId !== srv.id);
+      window.rentUniData.servicios = window.rentUniData.servicios.filter((s) => s.id !== srv.id);
+      await guardarEnNube(`Eliminó gasto eventual ${srv.nombre}`, getCurrentUser().nombre);
+      closeSheet(); renderAll(); showToast('Eliminado');
     });
   }
 }
 
 function openNuevoGastoEventualSheet() {
   const periodo = getPeriodoKey();
-  const html = `
-    <p class="card-desc" style="margin-bottom:12px;">Este gasto se aplicará únicamente a <strong>${formatPeriodoHumano(periodo)}</strong> y se dividirá proporcionalmente entre los 4.</p>
-    <div class="form-group">
-      <label class="form-label">Concepto del gasto</label>
-      <input type="text" id="newEvNombre" class="glass-input" placeholder="Ej. Compra de pintura / Reparación" />
-    </div>
-    <div class="form-group">
-      <label class="form-label">Monto total (MXN)</label>
-      <input type="number" step="0.01" id="newEvMonto" class="glass-input" placeholder="850.00" />
-    </div>
+  openSheet('Nuevo Gasto Eventual', `
+    <p class="card-desc" style="margin-bottom:12px;">Se aplicará solo a <strong>${formatPeriodoHumano(periodo)}</strong>.</p>
+    <div class="form-group"><label class="form-label">Concepto</label><input type="text" id="newEvNombre" class="glass-input" placeholder="Ej. Reparación / Pintura" /></div>
+    <div class="form-group"><label class="form-label">Monto total (MXN)</label><input type="number" step="0.01" id="newEvMonto" class="glass-input" placeholder="850.00" /></div>
     <button type="button" id="btnCrearEventual" class="glass-btn-primary">Agregar Gasto al Mes</button>
-  `;
-  openSheet('Nuevo Gasto Eventual', html);
-
+  `);
   document.getElementById('btnCrearEventual').addEventListener('click', async () => {
     const nombre = document.getElementById('newEvNombre').value.trim();
     const montoBase = parseFloat(document.getElementById('newEvMonto').value);
-    if (!nombre || isNaN(montoBase) || montoBase <= 0) {
-      showToast('Ingresa concepto y monto mayor a 0');
-      return;
-    }
-    await db.servicios.add({
-      nombre,
-      montoBase,
-      frecuencia: 'unico',
-      tipo: 'eventual',
-      esVariable: false,
-      periodoUnico: periodo,
-      activo: true,
-      porcentajesCustom: null,
-      orden: 999
+    if (!nombre || isNaN(montoBase) || montoBase <= 0) { showToast('Completa concepto y monto'); return; }
+    window.rentUniData.servicios.push({
+      id: nextId(window.rentUniData.servicios), nombre, montoBase, frecuencia: 'unico', tipo: 'eventual', esVariable: false, periodoUnico: periodo, activo: true, orden: 999
     });
-    closeSheet();
-    await renderAll();
-    showToast('Gasto eventual agregado');
+    await guardarEnNube(`Agregó gasto eventual ${nombre} (${formatMoney(montoBase)})`, getCurrentUser().nombre);
+    closeSheet(); renderAll(); showToast('Gasto agregado');
   });
 }
 
-// ==================== VISTA 3: REPARTO AUTOMÁTICO Y CUENTAS ====================
+// ==================== VISTA 3: REPARTO ====================
 function renderRepartoView(periodo, pagos, servicios, gastosReg, beneficiarios, entregas) {
   const brutoRentas = pagos.reduce((acc, p) => acc + (Number(p.montoPagado) || 0), 0);
   const totalServicios = calcularTotalServiciosMes(periodo, servicios, gastosReg);
@@ -968,32 +899,22 @@ function renderRepartoView(periodo, pagos, servicios, gastosReg, beneficiarios, 
       const rentaParte = (brutoRentas * pct) / 100;
       const gastoParte = (totalServicios * pct) / 100;
       const netoParte = rentaParte - gastoParte;
-      const entrega = entregasMap.get(ben.id);
-      const isEntregado = Boolean(entrega && entrega.entregado);
-
-      const cuentaPrincipal = (ben.cuentasBancarias || [])[0];
-      const bancoResumen = cuentaPrincipal && cuentaPrincipal.numeroCuenta
-        ? `${cuentaPrincipal.banco} · ••••${cuentaPrincipal.numeroCuenta.slice(-4)}`
-        : 'Sin cuenta capturada';
+      const isEntregado = Boolean(entregasMap.get(ben.id)?.entregado);
+      const c0 = (ben.cuentasBancarias || [])[0];
+      const resumen = c0 && c0.numeroCuenta ? `${c0.banco} · ••••${c0.numeroCuenta.slice(-4)}` : 'Sin cuenta capturada';
 
       return `
         <div class="item-glass-card beneficiario-card ${isEntregado ? 'is-paid' : ''}" data-ben-id="${ben.id}">
           <div class="ben-top-row">
             <div class="item-left">
               <div class="status-orb">${isEntregado ? '✓' : `${pct}%`}</div>
-              <div class="item-info">
-                <div class="item-title">${escapeHTML(ben.nombre)}</div>
-                <div class="item-sub">${escapeHTML(bancoResumen)}</div>
-              </div>
+              <div class="item-info"><div class="item-title">${escapeHTML(ben.nombre)}</div><div class="item-sub">${escapeHTML(resumen)}</div></div>
             </div>
             <div class="item-right">
               <div class="item-price ${netoParte >= 0 ? 'text-emerald' : 'text-rose'}">${formatMoney(netoParte)}</div>
-              <span class="status-badge ${isEntregado ? 'badge-paid' : 'badge-pending'}">
-                ${isEntregado ? 'Transferido ✓' : 'Por transferir'}
-              </span>
+              <span class="status-badge ${isEntregado ? 'badge-paid' : 'badge-pending'}">${isEntregado ? 'Transferido ✓' : 'Por transferir'}</span>
             </div>
           </div>
-
           <div class="ben-breakdown-row">
             <span>Renta (${pct}%): <strong class="text-emerald">+${formatMoney(rentaParte)}</strong></span>
             <span>Servicios (${pct}%): <strong class="text-amber">-${formatMoney(gastoParte)}</strong></span>
@@ -1007,257 +928,173 @@ function renderRepartoView(periodo, pagos, servicios, gastosReg, beneficiarios, 
     card.addEventListener('click', () => {
       const id = Number(card.dataset.benId);
       const ben = beneficiarios.find((b) => b.id === id);
-      const entrega = entregasMap.get(id);
-      const pct = Number(ben.porcentaje) || 0;
-      const netoParte = ((brutoRentas - totalServicios) * pct) / 100;
-      openBeneficiarioSheet(ben, entrega, periodo, netoParte);
+      openBeneficiarioSheet(ben, entregasMap.get(id), periodo, ((brutoRentas - totalServicios) * Number(ben.porcentaje)) / 100);
     });
   });
 }
 
 function openBeneficiarioSheet(ben, entregaExistente, periodo, netoParte) {
+  const admin = isAdminUser();
   const isEntregado = Boolean(entregaExistente && entregaExistente.entregado);
-  const cuentas = ben.cuentasBancarias || [];
+  const cuentasHTML = (ben.cuentasBancarias || []).map((cta) => `
+    <div class="bank-account-box">
+      <div class="bank-row-top">
+        <strong>${escapeHTML(cta.banco || 'Banco')} (${escapeHTML(cta.tipo || 'CLABE')})</strong>
+        ${cta.numeroCuenta ? `<button type="button" class="copy-mini-btn" data-copy="${escapeHTML(cta.numeroCuenta)}">Copiar</button>` : ''}
+      </div>
+      <div class="item-sub">Titular: ${escapeHTML(cta.titular || ben.nombre)}</div>
+      <div style="font-family:monospace; font-size:0.92rem; margin-top:4px; color:#e0f2fe;">${escapeHTML(cta.numeroCuenta || 'Sin número registrado')}</div>
+    </div>
+  `).join('');
 
-  const cuentasHTML = cuentas.length
-    ? cuentas
-        .map(
-          (cta) => `
-        <div class="bank-account-box">
-          <div class="bank-row-top">
-            <strong>${escapeHTML(cta.banco || 'Banco')} (${escapeHTML(cta.tipo || 'CLABE')})</strong>
-            ${
-              cta.numeroCuenta
-                ? `<button type="button" class="copy-mini-btn" data-copy="${escapeHTML(cta.numeroCuenta)}">Copiar</button>`
-                : ''
-            }
-          </div>
-          <div class="item-sub">Titular: ${escapeHTML(cta.titular || ben.nombre)}</div>
-          <div style="font-family:monospace; font-size:0.92rem; margin-top:4px; color:#e0f2fe;">
-            ${escapeHTML(cta.numeroCuenta || 'Sin número registrado')}
-          </div>
-        </div>
-      `
-        )
-        .join('')
-    : `<p class="card-desc">No hay cuentas registradas aún.</p>`;
-
-  let html = `
+  openSheet(ben.nombre, `
     <div class="glass-card" style="margin-bottom:14px; text-align:center;">
       <span class="micro-label">NETO A TRANSFERIR (${ben.porcentaje}%)</span>
       <div class="hero-amount text-emerald">${formatMoney(netoParte)}</div>
     </div>
-
-    <div class="section-header-row">
-      <h4 class="section-title">Cuentas Bancarias</h4>
-    </div>
     ${cuentasHTML}
-
-    <div id="slideEntregaContainer"></div>
-
-    <div class="protected-edit-box">
-      <button type="button" id="btnToggleAgregarCuenta" class="lock-toggle-btn">
-        <span>🔒</span> Agregar otra cuenta bancaria a ${escapeHTML(ben.nombre)}
-      </button>
-      <div id="drawerNuevaCuenta" class="protected-drawer">
-        <div class="form-group">
-          <label class="form-label">Banco</label>
-          <input type="text" id="newCtaBanco" class="glass-input" placeholder="Ej. BBVA, Banorte, Nu..." />
-        </div>
-        <div class="form-group">
-          <label class="form-label">Nombre del titular</label>
-          <input type="text" id="newCtaTitular" class="glass-input" value="${escapeHTML(ben.nombre)}" />
-        </div>
-        <div class="form-group">
-          <label class="form-label">CLABE / Número de Cuenta / Tarjeta</label>
-          <input type="text" id="newCtaNumero" class="glass-input" placeholder="18 dígitos CLABE o 16 tarjeta" />
-        </div>
-        <div class="form-group">
-          <label class="form-label">Tipo</label>
-          <select id="newCtaTipo" class="glass-select">
-            <option value="CLABE">CLABE Interbancaria</option>
-            <option value="Tarjeta">Tarjeta de Débito</option>
-            <option value="Cuenta">Número de Cuenta</option>
-          </select>
-        </div>
-        <button type="button" id="btnGuardarNuevaCuenta" class="glass-btn-primary">Guardar cuenta</button>
-      </div>
-    </div>
-  `;
-
-  openSheet(ben.nombre, html);
+    ${admin ? '<div id="slideEntregaContainer"></div>' : '<div class="role-banner">🔒 Solo <strong>Mamá</strong> puede marcar transferencias como entregadas.</div>'}
+  `);
 
   document.querySelectorAll('[data-copy]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const val = btn.dataset.copy;
-      try {
-        await navigator.clipboard.writeText(val);
-        showToast('Cuenta copiada al portapapeles');
-      } catch {
-        showToast('No se pudo copiar automáticamente');
-      }
+      try { await navigator.clipboard.writeText(btn.dataset.copy); showToast('Copiado'); } catch { showToast('No se pudo copiar'); }
     });
   });
 
-  if (!isEntregado) {
-    mountSlideToConfirm('slideEntregaContainer', {
-      label: 'Desliza para marcar transferido',
-      onConfirm: async () => {
-        await db.reparto_entregas.add({
-          beneficiarioId: ben.id,
-          periodo,
-          entregado: true,
-          montoNeto: netoParte,
-          fechaEntrega: new Date().toISOString()
-        });
-        closeSheet();
-        await renderAll();
-        showToast(`Transferencia a ${ben.nombre} registrada`);
-      }
-    });
-  } else {
-    mountSlideToConfirm('slideEntregaContainer', {
-      label: 'Desliza para desmarcar transferencia',
-      danger: true,
-      onConfirm: async () => {
-        await db.reparto_entregas.delete(entregaExistente.id);
-        closeSheet();
-        await renderAll();
-        showToast('Transferencia desmarcada');
-      }
-    });
+  if (admin) {
+    mountSlideToConfirm('slideEntregaContainer', isEntregado
+      ? {
+          label: 'Desliza para desmarcar transferencia', danger: true,
+          onConfirm: async () => {
+            window.rentUniData.reparto_entregas = window.rentUniData.reparto_entregas.filter((e) => !(e.beneficiarioId === ben.id && e.periodo === periodo));
+            await guardarEnNube(`Desmarcó transferencia a ${ben.nombre}`, getCurrentUser().nombre);
+            closeSheet(); renderAll(); showToast('Desmarcada');
+          }
+        }
+      : {
+          label: 'Desliza para marcar transferido',
+          onConfirm: async () => {
+            window.rentUniData.reparto_entregas.push({ id: nextId(window.rentUniData.reparto_entregas), beneficiarioId: ben.id, periodo, entregado: true, montoNeto: netoParte, fechaEntrega: new Date().toISOString() });
+            await guardarEnNube(`Marcó transferido ${formatMoney(netoParte)} a ${ben.nombre}`, getCurrentUser().nombre);
+            closeSheet(); renderAll(); showToast('Transferencia registrada');
+          }
+        }
+    );
   }
-
-  document.getElementById('btnToggleAgregarCuenta').addEventListener('click', (e) => {
-    const drawer = document.getElementById('drawerNuevaCuenta');
-    const isOpen = drawer.classList.toggle('open');
-    e.currentTarget.classList.toggle('unlocked', isOpen);
-  });
-
-  document.getElementById('btnGuardarNuevaCuenta').addEventListener('click', async () => {
-    const banco = document.getElementById('newCtaBanco').value.trim();
-    const titular = document.getElementById('newCtaTitular').value.trim();
-    const numeroCuenta = document.getElementById('newCtaNumero').value.trim();
-    const tipo = document.getElementById('newCtaTipo').value;
-
-    if (!banco || !numeroCuenta) {
-      showToast('Completa banco y número de cuenta');
-      return;
-    }
-
-    const updatedCuentas = [
-      ...(ben.cuentasBancarias || []),
-      {
-        id: `cta_${ben.id}_${Date.now()}`,
-        banco,
-        titular: titular || ben.nombre,
-        numeroCuenta,
-        tipo,
-        principal: false
-      }
-    ];
-
-    await db.beneficiarios.update(ben.id, { cuentasBancarias: updatedCuentas });
-    closeSheet();
-    await renderAll();
-    showToast('Cuenta bancaria añadida');
-  });
 }
 
-// ==================== VISTA 4: AJUSTES DE BENEFICIARIOS ====================
-async function renderAjustesBeneficiarios(beneficiariosParam) {
-  const beneficiarios = beneficiariosParam || (await db.beneficiarios.orderBy('orden').toArray());
+// ==================== VISTA 4: ACTIVIDAD, USUARIOS Y BENEFICIARIOS ====================
+function renderActividadView() {
+  const el = document.getElementById('actividadListContainer');
+  const log = window.rentUniData.actividad || [];
+  if (!log.length) { el.innerHTML = `<p class="card-desc">Aún no hay actividad registrada.</p>`; return; }
+  el.innerHTML = log.slice(0, 15).map((item) => `
+    <div class="activity-row">
+      <div><strong>${escapeHTML(item.usuario)}</strong> · ${escapeHTML(item.texto)}</div>
+      <div class="activity-meta">${formatRelativeTime(item.fecha)}</div>
+    </div>
+  `).join('');
+}
+
+function renderAjustesUsuarios() {
+  const container = document.getElementById('ajustesUsuariosContainer');
+  const users = window.rentUniData.usuarios || [];
+  const unlocked = state.usuariosUnlocked;
+
+  container.innerHTML = users.map((u) => `
+    <div class="bank-account-box" data-edit-user="${u.id}">
+      <div style="display:grid; grid-template-columns: 2fr 1fr; gap:8px; align-items:end;">
+        <div class="form-group" style="margin-bottom:0;">
+          <label class="form-label">${u.rol === 'admin' ? 'Administradora (Cobros)' : 'Miembro'}</label>
+          <input type="text" class="glass-input usr-name-input" value="${escapeHTML(u.nombre)}" ${!unlocked ? 'disabled' : ''} />
+        </div>
+        <div class="form-group" style="margin-bottom:0;">
+          <label class="form-label">NIP</label>
+          <input type="text" maxlength="4" class="glass-input usr-nip-input" value="${unlocked ? escapeHTML(u.nip || '') : (u.nip ? '••••' : 'Sin NIP')}" ${!unlocked ? 'disabled' : ''} placeholder="4 núm" />
+        </div>
+      </div>
+    </div>
+  `).join('');
+
+  if (unlocked) {
+    container.innerHTML += `<button type="button" id="btnGuardarUsuarios" class="glass-btn-primary mt-10">Guardar los 4 perfiles</button>`;
+    document.getElementById('btnGuardarUsuarios').addEventListener('click', async () => {
+      container.querySelectorAll('[data-edit-user]').forEach((box) => {
+        const id = box.dataset.editUser;
+        const u = window.rentUniData.usuarios.find((x) => x.id === id);
+        if (!u) return;
+        const nombre = box.querySelector('.usr-name-input').value.trim();
+        const nip = box.querySelector('.usr-nip-input').value.trim();
+        if (nombre) u.nombre = nombre;
+        if (nip === '' || /^\d{4}$/.test(nip)) u.nip = nip || null;
+      });
+      state.usuariosUnlocked = false;
+      const btn = document.getElementById('btnToggleEditUsuarios');
+      btn.classList.remove('unlocked');
+      btn.innerHTML = '<span class="lock-icon">🔒</span> Desbloquear';
+      await guardarEnNube('Actualizó nombres o NIPs de perfiles', getCurrentUser().nombre);
+      renderAll(); showToast('Perfiles guardados');
+    });
+  }
+}
+
+function renderAjustesBeneficiarios(beneficiariosParam) {
+  const beneficiarios = beneficiariosParam || window.rentUniData.beneficiarios || [];
   const container = document.getElementById('ajustesBeneficiariosContainer');
   const unlocked = state.beneficiariosUnlocked;
 
-  container.innerHTML = beneficiarios
-    .map((ben) => {
-      const cta0 = (ben.cuentasBancarias || [])[0] || { banco: '', numeroCuenta: '', titular: ben.nombre };
-      return `
-        <div class="bank-account-box" data-edit-ben="${ben.id}">
-          <div class="form-group">
-            <label class="form-label">Nombre Persona ${ben.orden}</label>
-            <input type="text" class="glass-input ben-name-input" value="${escapeHTML(ben.nombre)}" ${!unlocked ? 'disabled' : ''} />
-          </div>
-          <div style="display:grid; grid-template-columns: 1fr 2fr; gap:8px;">
-            <div class="form-group" style="margin-bottom:0;">
-              <label class="form-label">Porcentaje (%)</label>
-              <input type="number" class="glass-input ben-pct-input" value="${ben.porcentaje}" ${!unlocked ? 'disabled' : ''} />
-            </div>
-            <div class="form-group" style="margin-bottom:0;">
-              <label class="form-label">Banco principal</label>
-              <input type="text" class="glass-input ben-bank-input" value="${escapeHTML(cta0.banco)}" ${!unlocked ? 'disabled' : ''} />
-            </div>
-          </div>
-          <div class="form-group mt-10" style="margin-bottom:0;">
-            <label class="form-label">CLABE / Cuenta principal</label>
-            <input type="text" class="glass-input ben-acc-input" value="${escapeHTML(cta0.numeroCuenta)}" ${!unlocked ? 'disabled' : ''} />
-          </div>
+  container.innerHTML = beneficiarios.map((ben) => {
+    const cta0 = (ben.cuentasBancarias || [])[0] || { banco: '', numeroCuenta: '', titular: ben.nombre };
+    return `
+      <div class="bank-account-box" data-edit-ben="${ben.id}">
+        <div class="form-group"><label class="form-label">Nombre Persona ${ben.orden}</label><input type="text" class="glass-input ben-name-input" value="${escapeHTML(ben.nombre)}" ${!unlocked ? 'disabled' : ''} /></div>
+        <div style="display:grid; grid-template-columns: 1fr 2fr; gap:8px;">
+          <div class="form-group" style="margin-bottom:0;"><label class="form-label">%</label><input type="number" class="glass-input ben-pct-input" value="${ben.porcentaje}" ${!unlocked ? 'disabled' : ''} /></div>
+          <div class="form-group" style="margin-bottom:0;"><label class="form-label">Banco</label><input type="text" class="glass-input ben-bank-input" value="${escapeHTML(cta0.banco)}" ${!unlocked ? 'disabled' : ''} /></div>
         </div>
-      `;
-    })
-    .join('');
+        <div class="form-group mt-10" style="margin-bottom:0;"><label class="form-label">CLABE / Cuenta</label><input type="text" class="glass-input ben-acc-input" value="${escapeHTML(cta0.numeroCuenta)}" ${!unlocked ? 'disabled' : ''} /></div>
+      </div>
+    `;
+  }).join('');
 
   if (unlocked) {
-    container.innerHTML += `
-      <button type="button" id="btnGuardarBeneficiarios" class="glass-btn-primary mt-10">
-        Guardar configuración de los 4 beneficiarios
-      </button>
-    `;
-
+    container.innerHTML += `<button type="button" id="btnGuardarBeneficiarios" class="glass-btn-primary mt-10">Guardar configuración de beneficiarios</button>`;
     document.getElementById('btnGuardarBeneficiarios').addEventListener('click', async () => {
-      const boxes = container.querySelectorAll('[data-edit-ben]');
       let sumaPct = 0;
       const updates = [];
-
-      boxes.forEach((box) => {
+      container.querySelectorAll('[data-edit-ben]').forEach((box) => {
         const id = Number(box.dataset.editBen);
-        const orig = beneficiarios.find((b) => b.id === id);
+        const orig = window.rentUniData.beneficiarios.find((b) => b.id === id);
         const nombre = box.querySelector('.ben-name-input').value.trim() || orig.nombre;
         const porcentaje = parseFloat(box.querySelector('.ben-pct-input').value) || 0;
         const banco = box.querySelector('.ben-bank-input').value.trim();
         const numeroCuenta = box.querySelector('.ben-acc-input').value.trim();
-
         sumaPct += porcentaje;
         const cuentas = [...(orig.cuentasBancarias || [])];
-        if (cuentas.length > 0) {
-          cuentas[0] = { ...cuentas[0], banco, titular: nombre, numeroCuenta };
-        } else {
-          cuentas.push({ id: `cta_${id}_1`, banco, titular: nombre, numeroCuenta, tipo: 'CLABE', principal: true });
-        }
-
+        if (cuentas.length > 0) cuentas[0] = { ...cuentas[0], banco, titular: nombre, numeroCuenta };
+        else cuentas.push({ id: `cta_${id}_1`, banco, titular: nombre, numeroCuenta, tipo: 'CLABE', principal: true });
         updates.push({ id, nombre, porcentaje, cuentasBancarias: cuentas });
       });
-
-      if (Math.abs(sumaPct - 100) > 0.01) {
-        showToast(`Los porcentajes suman ${sumaPct}% (deben sumar 100%)`);
-        return;
-      }
-
-      for (const u of updates) {
-        await db.beneficiarios.update(u.id, {
-          nombre: u.nombre,
-          porcentaje: u.porcentaje,
-          cuentasBancarias: u.cuentasBancarias
-        });
-      }
-
+      if (Math.abs(sumaPct - 100) > 0.01) { showToast(`Los porcentajes suman ${sumaPct}% (deben sumar 100%)`); return; }
+      updates.forEach((u) => {
+        const idx = window.rentUniData.beneficiarios.findIndex((b) => b.id === u.id);
+        if (idx !== -1) window.rentUniData.beneficiarios[idx] = { ...window.rentUniData.beneficiarios[idx], nombre: u.nombre, porcentaje: u.porcentaje, cuentasBancarias: u.cuentasBancarias };
+      });
       state.beneficiariosUnlocked = false;
       const toggleBtn = document.getElementById('btnToggleEditBeneficiarios');
       toggleBtn.classList.remove('unlocked');
       toggleBtn.innerHTML = '<span class="lock-icon">🔒</span> Desbloquear';
-
-      await renderAll();
-      showToast('Beneficiarios y cuentas guardados');
+      await guardarEnNube('Actualizó porcentajes/cuentas', getCurrentUser().nombre);
+      renderAll(); showToast('Beneficiarios guardados');
     });
   }
 }
 
-// ==================== COMPONENTE SLIDE-TO-CONFIRM ====================
+// ==================== SLIDE-TO-CONFIRM & BOTTOM SHEET ====================
 function mountSlideToConfirm(containerId, { label, danger = false, onConfirm }) {
   const container = document.getElementById(containerId);
   if (!container) return;
-
   container.innerHTML = `
     <div class="slide-confirm-track ${danger ? 'danger' : ''}">
       <div class="slide-confirm-fill"></div>
@@ -1265,64 +1102,43 @@ function mountSlideToConfirm(containerId, { label, danger = false, onConfirm }) 
       <div class="slide-confirm-thumb">→</div>
     </div>
   `;
-
   const track = container.querySelector('.slide-confirm-track');
   const thumb = container.querySelector('.slide-confirm-thumb');
   const fill = container.querySelector('.slide-confirm-fill');
-
-  let dragging = false;
-  let startX = 0;
-  let currentX = 0;
-
+  let dragging = false, startX = 0, currentX = 0;
   const getMaxSlide = () => track.clientWidth - thumb.clientWidth - 8;
 
-  const onStart = (clientX) => {
-    dragging = true;
-    startX = clientX - currentX;
-    thumb.style.transition = 'none';
-    fill.style.transition = 'none';
-  };
-
-  const onMove = (clientX) => {
+  const onStart = (x) => { dragging = true; startX = x - currentX; thumb.style.transition = 'none'; fill.style.transition = 'none'; };
+  const onMove = (x) => {
     if (!dragging) return;
-    const max = getMaxSlide();
-    currentX = Math.max(0, Math.min(max, clientX - startX));
+    currentX = Math.max(0, Math.min(getMaxSlide(), x - startX));
     thumb.style.transform = `translateX(${currentX}px)`;
     fill.style.width = `${currentX + thumb.clientWidth + 4}px`;
   };
-
   const onEnd = async () => {
     if (!dragging) return;
     dragging = false;
-    const max = getMaxSlide();
-    if (currentX >= max * 0.86) {
-      thumb.style.transform = `translateX(${max}px)`;
+    if (currentX >= getMaxSlide() * 0.86) {
+      thumb.style.transform = `translateX(${getMaxSlide()}px)`;
       fill.style.width = '100%';
       if (navigator.vibrate) navigator.vibrate(25);
       await onConfirm();
-      // Resetear el slider si hubo validación fallida y no se cerró el cajón
-      currentX = 0;
-      thumb.style.transform = 'translateX(0px)';
-      fill.style.width = '56px';
+      currentX = 0; thumb.style.transform = 'translateX(0px)'; fill.style.width = '56px';
     } else {
       currentX = 0;
       thumb.style.transition = 'transform 0.25s cubic-bezier(0.22, 1, 0.36, 1)';
       fill.style.transition = 'width 0.25s cubic-bezier(0.22, 1, 0.36, 1)';
-      thumb.style.transform = 'translateX(0px)';
-      fill.style.width = '56px';
+      thumb.style.transform = 'translateX(0px)'; fill.style.width = '56px';
     }
   };
-
   thumb.addEventListener('touchstart', (e) => onStart(e.touches[0].clientX), { passive: true });
   window.addEventListener('touchmove', (e) => { if (dragging) onMove(e.touches[0].clientX); }, { passive: true });
   window.addEventListener('touchend', onEnd);
-
   thumb.addEventListener('mousedown', (e) => onStart(e.clientX));
   window.addEventListener('mousemove', (e) => { if (dragging) onMove(e.clientX); });
   window.addEventListener('mouseup', onEnd);
 }
 
-// ==================== GESTIÓN DEL BOTTOM SHEET ====================
 function openSheet(title, bodyHTML) {
   document.getElementById('sheetTitle').textContent = title;
   document.getElementById('sheetBody').innerHTML = bodyHTML;
@@ -1342,26 +1158,8 @@ function closeSheet() {
 function setupSheetSwipeToClose() {
   const handle = document.getElementById('sheetDragHandle');
   const sheet = document.getElementById('bottomSheet');
-  let startY = 0;
-  let deltaY = 0;
-
-  handle.addEventListener('touchstart', (e) => {
-    startY = e.touches[0].clientY;
-    sheet.style.transition = 'none';
-  }, { passive: true });
-
-  handle.addEventListener('touchmove', (e) => {
-    deltaY = Math.max(0, e.touches[0].clientY - startY);
-    sheet.style.transform = `translate(-50%, ${deltaY}px)`;
-  }, { passive: true });
-
-  handle.addEventListener('touchend', () => {
-    sheet.style.transition = '';
-    if (deltaY > 95) {
-      closeSheet();
-    } else {
-      sheet.style.transform = '';
-    }
-    deltaY = 0;
-  });
+  let startY = 0, deltaY = 0;
+  handle.addEventListener('touchstart', (e) => { startY = e.touches[0].clientY; sheet.style.transition = 'none'; }, { passive: true });
+  handle.addEventListener('touchmove', (e) => { deltaY = Math.max(0, e.touches[0].clientY - startY); sheet.style.transform = `translate(-50%, ${deltaY}px)`; }, { passive: true });
+  handle.addEventListener('touchend', () => { sheet.style.transition = ''; if (deltaY > 95) closeSheet(); else sheet.style.transform = ''; deltaY = 0; });
 }

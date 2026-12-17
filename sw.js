@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rentaglass-v3-cache-01';
+const CACHE_NAME = 'rentuni-v4-cache-01';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -8,12 +8,13 @@ const ASSETS_TO_CACHE = [
   './manifest.json',
   './icons/icon-192.png',
   './icons/icon-512.png',
-  'https://unpkg.com/dexie@4.0.8/dist/dexie.min.js'
+  'https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js',
+  'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js'
 ];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS_TO_CACHE))
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS_TO_CACHE).catch(() => {}))
   );
   self.skipWaiting();
 });
@@ -35,6 +36,11 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
+  const url = event.request.url;
+  // No interceptar llamadas de API de Firestore
+  if (url.includes('firestore.googleapis.com') || url.includes('firebaseio.com')) {
+    return;
+  }
 
   event.respondWith(
     caches.match(event.request).then((cachedResponse) => {

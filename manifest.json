@@ -1,7 +1,7 @@
 {
-  "name": "RentaGlass — Gestión de Rentas y Reparto",
-  "short_name": "RentaGlass",
-  "description": "Control de cobros de renta, abonos parciales, servicios fijos/variables y reparto porcentual offline-first",
+  "name": "RentUni — Gestión de Rentas y Reparto",
+  "short_name": "RentUni",
+  "description": "Control colaborativo en tiempo real de cobros, servicios fijos/variables y reparto familiar con modo offline",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
